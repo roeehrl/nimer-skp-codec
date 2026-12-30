@@ -866,11 +866,10 @@ fn process_face(
     };
     let world_normal = mat4_transform_normal(world_mat, local_normal);
 
-    // Outer/inner rings are already in world space; check whether geometric winding
-    // matches `world_normal` so that ear-clipping emits triangles facing `world_normal`.
-    let ring_normal = newell_normal(&outer_ring);
-    let flip = dot3(ring_normal, world_normal) < 0.0 || mirrored;
-    let (vertices, indices) = triangulate_face(&outer_ring, &inner_rings, world_normal, flip);
+    // `mat4_transform_normal` already accounts for negative determinant transforms, and
+    // `triangulate_face` enforces CCW winding in a right-handed basis aligned to
+    // `world_normal`, so flipping again here would invert mirrored faces twice.
+    let (vertices, indices) = triangulate_face(&outer_ring, &inner_rings, world_normal, false);
     if indices.is_empty() {
         return;
     }

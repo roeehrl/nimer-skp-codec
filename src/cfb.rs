@@ -268,12 +268,12 @@ impl<'a> CfbFile<'a> {
         out
     }
 
-    fn walk_dir(
+    fn walk_dir_entries(
         &self,
         idx: usize,
         prefix: &str,
         visited: &mut [bool],
-        out: &mut Vec<(String, u64)>,
+        out: &mut Vec<(String, usize)>,
     ) {
         if idx >= self.entries.len() || visited[idx] {
             return;
@@ -281,7 +281,7 @@ impl<'a> CfbFile<'a> {
         visited[idx] = true;
         let entry = &self.entries[idx];
         if entry.left_sibling_id != NO_STREAM {
-            self.walk_dir(entry.left_sibling_id as usize, prefix, visited, out);
+            self.walk_dir_entries(entry.left_sibling_id as usize, prefix, visited, out);
         }
         let path = if prefix.is_empty() {
             entry.name.clone()
@@ -289,32 +289,49 @@ impl<'a> CfbFile<'a> {
             format!("{prefix}/{}", entry.name)
         };
         if entry.object_type == OBJ_STREAM {
-            out.push((path, entry.stream_size));
+            out.push((path, idx));
         } else if entry.object_type == OBJ_STORAGE && entry.child_id != NO_STREAM {
-            self.walk_dir(entry.child_id as usize, &path, visited, out);
+            self.walk_dir_entries(entry.child_id as usize, &path, visited, out);
         }
         if entry.right_sibling_id != NO_STREAM {
-            self.walk_dir(entry.right_sibling_id as usize, prefix, visited, out);
+            self.walk_dir_entries(entry.right_sibling_id as usize, prefix, visited, out);
         }
     }
 
-    /// Read a stream by its exact path or bare entry name (case-insensitive fallback).
+    fn walk_dir(
+        &self,
+        idx: usize,
+        prefix: &str,
+        visited: &mut [bool],
+        out: &mut Vec<(String, u64)>,
+    ) {
+        let mut entries = Vec::new();
+        self.walk_dir_entries(idx, prefix, visited, &mut entries);
+        for (path, entry_idx) in entries {
+            out.push((path, self.entries[entry_idx].stream_size));
+        }
+    }
+
+    /// Read a stream by its exact full path (case-insensitive) before falling
+    /// back to a bare leaf-name match.
     pub fn read_stream(&self, target: &str) -> Result<Vec<u8>> {
         let norm = target.trim_start_matches('/').to_lowercase();
-        let entry = self
-            .entries
+        let mut indexed = Vec::new();
+        if let Some(root) = self.entries.first() {
+            if root.child_id != NO_STREAM {
+                let mut visited = vec![false; self.entries.len()];
+                self.walk_dir_entries(root.child_id as usize, "", &mut visited, &mut indexed);
+            }
+        }
+        let entry = indexed
             .iter()
-            .find(|e| e.object_type == OBJ_STREAM && e.name.to_lowercase() == norm)
+            .find(|(p, _)| p.to_lowercase() == norm)
+            .map(|&(_, idx)| &self.entries[idx])
             .or_else(|| {
-                let list = self.list_streams();
-                list.iter()
-                    .find(|(p, _)| p.to_lowercase() == norm)
-                    .and_then(|_| {
-                        let base = norm.rsplit('/').next().unwrap_or(&norm);
-                        self.entries
-                            .iter()
-                            .find(|e| e.object_type == OBJ_STREAM && e.name.to_lowercase() == base)
-                    })
+                let base = norm.rsplit('/').next().unwrap_or(&norm);
+                self.entries
+                    .iter()
+                    .find(|e| e.object_type == OBJ_STREAM && e.name.to_lowercase() == base)
             })
             .ok_or_else(|| SkpError::not_found(format!("CFB stream '{target}'")))?;
 

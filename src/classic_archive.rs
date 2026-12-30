@@ -157,13 +157,18 @@ fn scan_new_class_headers(stream: &[u8]) -> Vec<ClassInfo> {
 }
 
 /// Parse `CVersionMap` (`(UTF-16LE class_name, u32 schema)` pairs) at stream offset 0.
-fn parse_version_map(stream: &[u8]) -> (BTreeMap<String, String>, usize) {
+fn parse_version_map(
+    stream: &[u8],
+    warnings: &mut Vec<String>,
+) -> (BTreeMap<String, String>, usize) {
+    const MAX_VMAP_ENTRIES: usize = 4096;
     let mut meta = BTreeMap::new();
     if !is_versioned_carchive(stream) {
         return (meta, 0);
     }
     let mut pos = 17usize;
-    for _ in 0..512 {
+    let mut count = 0usize;
+    while count < MAX_VMAP_ENTRIES {
         if stream.get(pos..pos + 3) != Some(&[0xFF, 0xFE, 0xFF]) {
             break;
         }
@@ -175,6 +180,12 @@ fn parse_version_map(stream: &[u8]) -> (BTreeMap<String, String>, usize) {
         };
         pos += 4;
         meta.insert(format!("class_schema:{name}"), schema.to_string());
+        count += 1;
+    }
+    if count == MAX_VMAP_ENTRIES && stream.get(pos..pos + 3) == Some(&[0xFF, 0xFE, 0xFF]) {
+        warnings.push(format!(
+            "CVersionMap exceeded {MAX_VMAP_ENTRIES} entries; trailing entries skipped"
+        ));
     }
     (meta, pos)
 }
@@ -237,7 +248,7 @@ pub fn decode_versioned_carchive(
     header.container_kind = ContainerKind::ClassicStream;
     let mut warnings = Vec::new();
 
-    let (metadata, _after_vmap) = parse_version_map(stream);
+    let (metadata, _after_vmap) = parse_version_map(stream, &mut warnings);
     let class_decls = scan_new_class_headers(stream);
     for c in &class_decls {
         entries.push(format!("class:{}@0x{:x}", c.name, c.pos));
@@ -316,17 +327,11 @@ pub fn decode_versioned_carchive(
     }
 
     // ------------------------------------------------------------------------
-    // 2. Parse CLayer records
+    // 2. Parse CLayer records (including visibility and RGBA color)
     // ------------------------------------------------------------------------
     if let Some(lc) = find_class("CLayer") {
-        let mut p = lc.after_header + 2; // skip attrs u16
-        if let Some(name) = read_utf16_str(stream, &mut p) {
-            scene.layers.push(Layer {
-                id: name.clone(),
-                name,
-                visible: true,
-                rgba: [128, 128, 128, 255],
-            });
+        if let Some(layer) = parse_clayer_at(stream, lc.after_header) {
+            scene.layers.push(layer);
         }
         let layer_tag = find_first_class_tag_before(stream, lc.after_header, geom_end, |s, off| {
             s.get(off + 2..off + 7) == Some(&[0x00, 0x00, 0xFF, 0xFE, 0xFF])
@@ -339,15 +344,11 @@ pub fn decode_versioned_carchive(
                     && stream[i + 1] == tbytes[1]
                     && stream.get(i + 2..i + 7) == Some(&[0x00, 0x00, 0xFF, 0xFE, 0xFF])
                 {
-                    let mut sp = i + 4;
-                    if let Some(name) = read_utf16_str(stream, &mut sp) {
-                        if !name.is_empty() && !scene.layers.iter().any(|l| l.name == name) {
-                            scene.layers.push(Layer {
-                                id: name.clone(),
-                                name,
-                                visible: true,
-                                rgba: [128, 128, 128, 255],
-                            });
+                    if let Some(layer) = parse_clayer_at(stream, i + 2) {
+                        if !layer.name.is_empty()
+                            && !scene.layers.iter().any(|l| l.name == layer.name)
+                        {
+                            scene.layers.push(layer);
                         }
                     }
                     i += 7;
@@ -391,7 +392,7 @@ pub fn decode_versioned_carchive(
                 ) {
                     if is_unit_plane([a, b, c, d]) {
                         if let Some(lc) = read_u32(s, off + 46) {
-                            return (1..=64).contains(&lc);
+                            return (1..=1024).contains(&lc);
                         }
                     }
                 }
@@ -474,6 +475,7 @@ pub fn decode_versioned_carchive(
     // Sequential 1-based slot table state synchronized from CEdge #1 onward.
     let mut slot_to_vid: HashMap<u32, u32> = HashMap::new();
     let mut slot_to_eid: HashMap<u32, u32> = HashMap::new();
+    let mut def_slot_to_id: HashMap<u16, String> = HashMap::new();
     let mut next_vid = 1u32;
     let mut next_eid = 1u32;
     let mut next_fid = 1u32;
@@ -482,12 +484,16 @@ pub fn decode_versioned_carchive(
         (edge_tag, vertex_tag, face_tag, loop_tag, edge_use_tag)
     {
         let start_pos = find_class("CEdge").map(|c| c.pos).unwrap_or(geom_start);
+        let first_def_hdr_pos = find_class("CComponentDefinition").map(|c| c.after_header);
+        let first_def_slot = first_def_hdr_pos
+            .and_then(|hdr| read_def_slot_from_header(stream, hdr, start_pos))
+            .unwrap_or_else(|| (e_tag & !W_CLASS_TAG).saturating_sub(2));
         let mut next_slot: u32 = (e_tag & !W_CLASS_TAG) as u32;
         let tex_coords_class_pos = find_class("CFaceTextureCoords").map(|c| c.pos);
 
-        // Locate all CComponentDefinition starts (wNewClassTag + wClassTag) and CGroup starts.
+        // Locate all CComponentDefinition starts (wNewClassTag + wClassTag) and their headers.
         let def_tag = e_tag.saturating_sub(3);
-        let mut section_starts: Vec<usize> = vec![start_pos];
+        let mut section_starts: Vec<(usize, Option<u16>)> = vec![(start_pos, Some(first_def_slot))];
 
         let def_bytes = def_tag.to_le_bytes();
         let mut si = start_pos;
@@ -498,7 +504,8 @@ pub fn decode_versioned_carchive(
                 && stream.get(si + 7..si + 9) == Some(&[0x01, 0x01])
             {
                 if let Some(body_off) = skip_def_header(stream, si + 2, geom_end, e_tag, f_tag) {
-                    section_starts.push(body_off);
+                    let hdr_def_slot = read_def_slot_from_header(stream, si + 2, body_off);
+                    section_starts.push((body_off, hdr_def_slot));
                     si = body_off;
                     continue;
                 }
@@ -508,14 +515,17 @@ pub fn decode_versioned_carchive(
 
         let mut prev_end_slot = next_slot;
         let mut parsed_sections: Vec<(usize, u32, EntitySet)> = Vec::new();
-        for (sec_i, &sec_start) in section_starts.iter().enumerate() {
-            let sec_end = section_starts.get(sec_i + 1).copied().unwrap_or(geom_end);
+        for (sec_i, &(sec_start, hdr_def_slot)) in section_starts.iter().enumerate() {
+            let sec_end = section_starts
+                .get(sec_i + 1)
+                .map(|&(p, _)| p)
+                .unwrap_or(geom_end);
             let mut def_slot = prev_end_slot;
             // Each subsequent CComponentDefinition section starts with:
             // CComponentDefinition (+1) + inline CLayer (+1) before its first entity.
             // If a CThumbnail wNewClassTag appeared in the preceding gap, account for it (+2).
             if sec_i > 0 {
-                let prev_end_pos = section_starts[sec_i - 1];
+                let prev_end_pos = section_starts[sec_i - 1].0;
                 let gap = &stream[prev_end_pos..sec_start];
                 let has_new_thumb = gap
                     .windows(16)
@@ -525,6 +535,12 @@ pub fn decode_versioned_carchive(
                 }
                 def_slot = prev_end_slot;
                 prev_end_slot += 2;
+            }
+            if let Some(hs) = hdr_def_slot {
+                def_slot = hs as u32;
+                if sec_i > 0 {
+                    prev_end_slot = def_slot.saturating_add(2);
+                }
             }
             let mut target_entities = EntitySet::default();
             let mut parser = ClassicGeomWalker {
@@ -557,17 +573,51 @@ pub fn decode_versioned_carchive(
                 next_eid: &mut next_eid,
                 next_fid: &mut next_fid,
                 entities: &mut target_entities,
+                warnings: &mut warnings,
             };
             parser.walk();
             prev_end_slot = parser.next_slot;
+            if hdr_def_slot.is_none() && sec_i > 0 {
+                if let Some(min_edge_slot) =
+                    find_min_edge_slot_in_section(stream, sec_start, sec_end, eu_tag, e_tag)
+                {
+                    if min_edge_slot > 2 {
+                        def_slot = (min_edge_slot - 2) as u32;
+                    }
+                }
+            }
             parsed_sections.push((sec_i, def_slot, target_entities));
         }
-        // Keep all parsed geometry in `scene.entities` because classic CArchive component
-        // definition sections share global `slot_to_vid`/`slot_to_eid` tables with root entities.
-        for (_sec_i, _def_slot, ents) in parsed_sections {
-            scene.entities.vertices.extend(ents.vertices);
-            scene.entities.edges.extend(ents.edges);
-            scene.entities.faces.extend(ents.faces);
+        // Build global lookup tables so any cross-section slot references remain resolvable
+        // when each section's entities are stored inside its own CComponentDefinition.
+        let mut global_verts: HashMap<u32, CVertex> = HashMap::new();
+        let mut global_edges: HashMap<u32, CEdge> = HashMap::new();
+        for (_, _, ents) in &parsed_sections {
+            for v in &ents.vertices {
+                global_verts.insert(v.id, v.clone());
+            }
+            for e in &ents.edges {
+                global_edges.insert(e.id, e.clone());
+            }
+        }
+        // Record each section inside its matching CComponentDefinition keyed by actual def_slot.
+        for (sec_i, def_slot, mut ents) in parsed_sections {
+            if let Ok(slot_u16) = u16::try_from(def_slot) {
+                let def_id = format!("def-{}", sec_i + 1);
+                ensure_referenced_topology(&mut ents, &global_verts, &global_edges);
+                def_slot_to_id.insert(slot_u16, def_id.clone());
+                scene.definitions.push(CComponentDefinition {
+                    id: def_id,
+                    name: format!("Definition {}", sec_i + 1),
+                    description: String::new(),
+                    is_group: false,
+                    entities: ents,
+                });
+            } else {
+                scene.entities.vertices.extend(ents.vertices);
+                scene.entities.edges.extend(ents.edges);
+                scene.entities.faces.extend(ents.faces);
+            }
         }
         next_slot = prev_end_slot;
         let _ = next_slot;
@@ -578,7 +628,12 @@ pub fn decode_versioned_carchive(
     // Fallback: if slot-synchronized walk missed any faces (e.g. due to an inline curve
     // record shifting slot counters), collect remaining valid vertices/edges/faces directly
     // from their verified class tags so no geometry is silently dropped.
-    if scene.entities.faces.is_empty() {
+    let total_def_faces: usize = scene
+        .definitions
+        .iter()
+        .map(|d| d.entities.faces.len())
+        .sum();
+    if scene.entities.faces.is_empty() && total_def_faces == 0 {
         if let (Some(v_tag), Some(f_tag), Some(l_tag), Some(eu_tag)) =
             (vertex_tag, face_tag, loop_tag, edge_use_tag)
         {
@@ -596,18 +651,20 @@ pub fn decode_versioned_carchive(
                 &mut next_vid,
                 &mut next_eid,
                 &mut next_fid,
+                &mut warnings,
             );
         }
     }
 
     // ------------------------------------------------------------------------
-    // 4. Parse CGroup instances & CComponentDefinition counts
+    // 4. Parse CGroup instances & resolve def_slot / mat_slot references
     // ------------------------------------------------------------------------
+    let mut raw_instances: Vec<(CComponentInstance, u16)> = Vec::new();
     if let Some(gc) = find_class("CGroup") {
         let mut g_idx = 0usize;
         // First CGroup at wNewClassTag
-        if let Some(inst) = parse_cgroup_body(stream, gc.after_header, g_idx) {
-            scene.entities.instances.push(inst);
+        if let Some(pair) = parse_cgroup_body(stream, gc.after_header, g_idx, &mat_slot_to_id) {
+            raw_instances.push(pair);
             g_idx += 1;
         }
         // Subsequent CGroup instances reusing wClassTag (detect tag right after first GUID)
@@ -638,8 +695,8 @@ pub fn decode_versioned_carchive(
                     && stream[j + 1] == gb[1]
                     && stream.get(j + 2..j + 4) == Some(&[0x00, 0x00])
                 {
-                    if let Some(inst) = parse_cgroup_body(stream, j + 2, g_idx) {
-                        scene.entities.instances.push(inst);
+                    if let Some(pair) = parse_cgroup_body(stream, j + 2, g_idx, &mat_slot_to_id) {
+                        raw_instances.push(pair);
                         g_idx += 1;
                         j += 120;
                         continue;
@@ -650,30 +707,57 @@ pub fn decode_versioned_carchive(
         }
     }
 
-    // Record detected component definition headers as metadata/definitions.
-    for (idx, dc) in class_decls
-        .iter()
-        .filter(|c| c.name == "CComponentDefinition")
-        .enumerate()
-    {
-        scene.definitions.push(CComponentDefinition {
-            id: format!("def-{}", idx + 1),
-            name: format!("Definition {}", idx + 1),
-            description: String::new(),
-            is_group: false,
-            entities: EntitySet::default(),
-        });
-        let _ = dc;
+    // Fallback metadata definitions when no geometry sections were parsed.
+    if scene.definitions.is_empty() {
+        for (idx, _dc) in class_decls
+            .iter()
+            .filter(|c| c.name == "CComponentDefinition")
+            .enumerate()
+        {
+            scene.definitions.push(CComponentDefinition {
+                id: format!("def-{}", idx + 1),
+                name: format!("Definition {}", idx + 1),
+                description: String::new(),
+                is_group: false,
+                entities: EntitySet::default(),
+            });
+        }
     }
 
-    // Omit unresolved empty classic CGroup instances whose def-slot has no populated definition
-    // (their vertices/edges/faces were already appended to root `scene.entities` above).
-    let def_ids: std::collections::HashSet<&str> =
-        scene.definitions.iter().map(|d| d.id.as_str()).collect();
-    scene
+    // Resolve each CGroup's `def_slot` to the matching `CComponentDefinition.id`.
+    let def_ids: std::collections::HashSet<String> =
+        scene.definitions.iter().map(|d| d.id.clone()).collect();
+    for (mut inst, def_slot) in raw_instances {
+        if let Some(def_id) = def_slot_to_id.get(&def_slot) {
+            inst.definition_id = def_id.clone();
+            if def_ids.contains(inst.definition_id.as_str()) {
+                scene.entities.instances.push(inst);
+            }
+        } else {
+            warnings.push(format!(
+                "CGroup '{}' references unresolved definition slot {def_slot}",
+                inst.id
+            ));
+        }
+    }
+
+    // Ensure no populated definition is orphaned (e.g., if CGroup instances were absent).
+    let referenced_defs: std::collections::HashSet<String> = scene
         .entities
         .instances
-        .retain(|inst| def_ids.contains(inst.definition_id.as_str()));
+        .iter()
+        .map(|i| i.definition_id.clone())
+        .collect();
+    for def in &scene.definitions {
+        if !referenced_defs.contains(def.id.as_str()) && !def.entities.faces.is_empty() {
+            scene
+                .entities
+                .vertices
+                .extend(def.entities.vertices.clone());
+            scene.entities.edges.extend(def.entities.edges.clone());
+            scene.entities.faces.extend(def.entities.faces.clone());
+        }
+    }
 
     // Extract first CCamera if present.
     if let Some(cc) = find_class("CCamera") {
@@ -736,7 +820,7 @@ fn skip_def_header(
     let eb = e_tag.to_le_bytes();
     let fb = f_tag.to_le_bytes();
     let mut i = start;
-    let limit = end.min(start + 512);
+    let limit = end.min(start.saturating_add(4096));
     while i + 12 <= limit {
         if (stream[i] == eb[0]
             && stream[i + 1] == eb[1]
@@ -751,6 +835,133 @@ fn skip_def_header(
         i += 1;
     }
     None
+}
+
+/// Extract the `CComponentDefinition` object slot from its inline `CLayer` trailer.
+/// Observed black-box layout after the trailing empty UTF-16LE string (`FF FE FF 00`):
+/// 25 bytes followed by a `u16` equal to `def_slot + 1` (the inline `CLayer` slot).
+fn read_def_slot_from_header(stream: &[u8], start: usize, end: usize) -> Option<u16> {
+    let limit = end.min(stream.len());
+    let slice = stream.get(start..limit)?;
+    let empty_off = slice
+        .windows(4)
+        .rposition(|w| w == [0xFF, 0xFE, 0xFF, 0x00])?;
+    let slot_plus_1 = read_u16(stream, start + empty_off + 25)?;
+    (slot_plus_1 > 1 && slot_plus_1 < W_BIG_OBJECT_TAG).then(|| slot_plus_1 - 1)
+}
+
+/// Fallback for a `CComponentDefinition` whose header stores `0` for its slot field:
+/// when the section starts with `CEdge`, its first edge sits at `def_slot + 2` (after
+/// the definition itself and its inline `CLayer`). The smallest `CEdgeUse` edge back-ref
+/// within the section identifies that first edge slot when it belongs to this section.
+fn find_min_edge_slot_in_section(
+    stream: &[u8],
+    sec_start: usize,
+    sec_end: usize,
+    eu_tag: u16,
+    e_tag: u16,
+) -> Option<u16> {
+    if read_u16(stream, sec_start) != Some(e_tag) {
+        return None;
+    }
+    let eub = eu_tag.to_le_bytes();
+    let mut min_edge: Option<u16> = None;
+    let mut i = sec_start;
+    while i + 9 <= sec_end {
+        if stream[i] == eub[0]
+            && stream[i + 1] == eub[1]
+            && stream[i + 2] == 0
+            && stream[i + 3] == 0
+        {
+            let edge_ref = u16::from_le_bytes([stream[i + 4], stream[i + 5]]);
+            let rev = stream[i + 6];
+            let loop_ref = u16::from_le_bytes([stream[i + 7], stream[i + 8]]);
+            if (rev == 0 || rev == 1)
+                && edge_ref > 2
+                && edge_ref < W_BIG_OBJECT_TAG
+                && loop_ref > edge_ref
+                && loop_ref < W_BIG_OBJECT_TAG
+            {
+                min_edge = Some(min_edge.map_or(edge_ref, |m| m.min(edge_ref)));
+            }
+        }
+        i += 1;
+    }
+    min_edge
+}
+
+/// Ensure every vertex and edge referenced by faces in `ents` is present locally
+/// so moving a section into `CComponentDefinition::entities` never drops faces.
+fn ensure_referenced_topology(
+    ents: &mut EntitySet,
+    global_verts: &HashMap<u32, CVertex>,
+    global_edges: &HashMap<u32, CEdge>,
+) {
+    let mut have_edges: std::collections::HashSet<u32> = ents.edges.iter().map(|e| e.id).collect();
+    let mut have_verts: std::collections::HashSet<u32> =
+        ents.vertices.iter().map(|v| v.id).collect();
+    let mut needed_edges = Vec::new();
+    for f in &ents.faces {
+        for eu in f
+            .outer_loop
+            .edge_uses
+            .iter()
+            .chain(f.inner_loops.iter().flat_map(|l| l.edge_uses.iter()))
+        {
+            if have_edges.insert(eu.edge_id) {
+                needed_edges.push(eu.edge_id);
+            }
+        }
+    }
+    for eid in needed_edges {
+        if let Some(edge) = global_edges.get(&eid) {
+            ents.edges.push(edge.clone());
+        }
+    }
+    let mut needed_verts = Vec::new();
+    for e in &ents.edges {
+        if have_verts.insert(e.start) {
+            needed_verts.push(e.start);
+        }
+        if have_verts.insert(e.end) {
+            needed_verts.push(e.end);
+        }
+    }
+    for vid in needed_verts {
+        if let Some(v) = global_verts.get(&vid) {
+            ents.vertices.push(v.clone());
+        }
+    }
+}
+
+/// Parse a `CLayer` record body (name, visibility flag, and RGBA color).
+/// Observed black-box layout: `attrs:u16`, `name:UTF-16LE`, 3 flag bytes,
+/// optional `material_name:UTF-16LE`, `flag:u8`, `visible:u8`, `rgba:[u8; 4]`.
+fn parse_clayer_at(stream: &[u8], body_start: usize) -> Option<Layer> {
+    let mut p = body_start + 2; // skip attrs u16
+    let name = read_utf16_str(stream, &mut p)?;
+    if name.is_empty() {
+        return None;
+    }
+    let mut visible = true;
+    let mut rgba = [128u8, 128, 128, 255];
+    if p + 3 <= stream.len() {
+        p += 3;
+        if stream.get(p..p + 3) == Some(&[0xFF, 0xFE, 0xFF]) {
+            let _mat_name = read_utf16_str(stream, &mut p);
+        }
+        if p + 6 <= stream.len() {
+            let _flag = stream[p];
+            visible = stream[p + 1] != 0;
+            rgba = [stream[p + 2], stream[p + 3], stream[p + 4], stream[p + 5]];
+        }
+    }
+    Some(Layer {
+        id: name.clone(),
+        name,
+        visible,
+        rgba,
+    })
 }
 
 fn parse_cmaterial_at(stream: &[u8], body_start: usize, idx: usize) -> Option<Material> {
@@ -804,7 +1015,12 @@ fn parse_cmaterial_at(stream: &[u8], body_start: usize, idx: usize) -> Option<Ma
     })
 }
 
-fn parse_cgroup_body(stream: &[u8], body_start: usize, idx: usize) -> Option<CComponentInstance> {
+fn parse_cgroup_body(
+    stream: &[u8],
+    body_start: usize,
+    idx: usize,
+    mat_slot_to_id: &HashMap<u16, String>,
+) -> Option<(CComponentInstance, u16)> {
     let mut p = body_start;
     // 12-byte CDrawingElement base (attrs u16, mat/layer u16, hidden u8, casts u8, receives u8, 5 bytes)
     let _attrs = read_u16(stream, p)?;
@@ -826,40 +1042,51 @@ fn parse_cgroup_body(stream: &[u8], body_start: usize, idx: usize) -> Option<CCo
     if !(0.01..=100.0).contains(&w.abs()) {
         return None;
     }
-    // Convert row-major 3x3 + translation + w into column-major Mat4 (metres).
+    let inv_w = if (w - 1.0).abs() > 1e-12 {
+        1.0 / w
+    } else {
+        1.0
+    };
+    // Normalize homogeneous d[0..12] by 1/w and convert row-major 3x3 + translation into column-major Mat4 (metres).
     let transform = [
-        d[0],
-        d[3],
-        d[6],
+        d[0] * inv_w,
+        d[3] * inv_w,
+        d[6] * inv_w,
         0.0,
-        d[1],
-        d[4],
-        d[7],
+        d[1] * inv_w,
+        d[4] * inv_w,
+        d[7] * inv_w,
         0.0,
-        d[2],
-        d[5],
-        d[8],
+        d[2] * inv_w,
+        d[5] * inv_w,
+        d[8] * inv_w,
         0.0,
-        d[9] * INCH_TO_M,
-        d[10] * INCH_TO_M,
-        d[11] * INCH_TO_M,
-        w,
+        d[9] * inv_w * INCH_TO_M,
+        d[10] * inv_w * INCH_TO_M,
+        d[11] * inv_w * INCH_TO_M,
+        1.0,
     ];
     let name = read_utf16_str(stream, &mut p).unwrap_or_default();
-    Some(CComponentInstance {
-        id: format!("grp-{}", idx + 1),
-        name: if name.is_empty() {
-            format!("Group {}", idx + 1)
-        } else {
-            name
+    let material_id = (mat_slot != 0)
+        .then(|| mat_slot_to_id.get(&mat_slot).cloned())
+        .flatten();
+    Some((
+        CComponentInstance {
+            id: format!("grp-{}", idx + 1),
+            name: if name.is_empty() {
+                format!("Group {}", idx + 1)
+            } else {
+                name
+            },
+            definition_id: format!("def-slot-{def_slot}"),
+            transform,
+            layer_id: None,
+            material_id,
+            is_group: true,
+            hidden,
         },
-        definition_id: format!("def-slot-{def_slot}"),
-        transform,
-        layer_id: None,
-        material_id: (mat_slot != 0).then(|| format!("mat-slot-{mat_slot}")),
-        is_group: true,
-        hidden,
-    })
+        def_slot,
+    ))
 }
 
 struct ClassicGeomWalker<'a> {
@@ -892,12 +1119,18 @@ struct ClassicGeomWalker<'a> {
     next_eid: &'a mut u32,
     next_fid: &'a mut u32,
     entities: &'a mut EntitySet,
+    warnings: &'a mut Vec<String>,
 }
 
 impl<'a> ClassicGeomWalker<'a> {
     fn walk(&mut self) {
         let mut stall_guard = 0usize;
-        while self.pos + 2 <= self.end && stall_guard < 500_000 {
+        let max_iters = self
+            .end
+            .saturating_sub(self.pos)
+            .saturating_add(16)
+            .max(5_000_000);
+        while self.pos + 2 <= self.end && stall_guard < max_iters {
             stall_guard += 1;
             let before = self.pos;
             if self.try_read_edge_or_face().is_none() {
@@ -909,6 +1142,12 @@ impl<'a> ClassicGeomWalker<'a> {
             if self.pos <= before {
                 self.pos = before + 1;
             }
+        }
+        if self.pos + 2 <= self.end && stall_guard >= max_iters {
+            self.warnings.push(format!(
+                "classic geometry walk stopped at {max_iters} iterations (pos 0x{:x} < end 0x{:x})",
+                self.pos, self.end
+            ));
         }
     }
 
@@ -1170,7 +1409,15 @@ impl<'a> ClassicGeomWalker<'a> {
         ];
 
         let loop_count = read_u32(self.stream, self.pos)? as usize;
-        if !(1..=64).contains(&loop_count) {
+        const MAX_FACE_LOOPS: usize = 1024;
+        if loop_count == 0 {
+            return None;
+        }
+        if loop_count > MAX_FACE_LOOPS {
+            self.warnings.push(format!(
+                "CFace at 0x{:x} reported {loop_count} loops (cap {MAX_FACE_LOOPS}); skipping",
+                self.pos
+            ));
             return None;
         }
         self.pos += 4;
@@ -1229,7 +1476,10 @@ impl<'a> ClassicGeomWalker<'a> {
 
         let mut edge_uses = Vec::new();
         let mut loop_slot = self.next_slot - 1;
-        for _ in 0..512 {
+        const MAX_EDGE_USES: usize = 16_384;
+        let mut eu_count = 0usize;
+        while eu_count < MAX_EDGE_USES {
+            eu_count += 1;
             let ep = self.pos;
             if ep + 2 > self.end {
                 break;
@@ -1292,6 +1542,12 @@ impl<'a> ClassicGeomWalker<'a> {
             }
             edge_uses.push(CEdgeUse { edge_id, reversed });
         }
+        if eu_count >= MAX_EDGE_USES {
+            self.warnings.push(format!(
+                "CLoop at 0x{:x} reached {MAX_EDGE_USES} edge-use cap; remaining edges truncated",
+                self.pos
+            ));
+        }
         Some(CLoop { edge_uses })
     }
 
@@ -1346,7 +1602,9 @@ fn collect_faces_fallback(
     next_vid: &mut u32,
     next_eid: &mut u32,
     next_fid: &mut u32,
+    warnings: &mut Vec<String>,
 ) {
+    const MAX_FALLBACK_LOOPS: u32 = 1024;
     let mut i = start;
     while i + 54 <= end {
         let w = u16::from_le_bytes([stream[i], stream[i + 1]]);
@@ -1366,7 +1624,8 @@ fn collect_faces_fallback(
                         .zip(read_f64(stream, cand + 16))
                         .zip(read_f64(stream, cand + 24))
                         .is_some_and(|(((a, b), c), d)| is_unit_plane([a, b, c, d]))
-                    && read_u32(stream, cand + 32).is_some_and(|lc| (1..=32).contains(&lc))
+                    && read_u32(stream, cand + 32)
+                        .is_some_and(|lc| (1..=MAX_FALLBACK_LOOPS).contains(&lc))
                     && read_u16(stream, cand + 36) == Some(l_tag)
             })
         };
@@ -1384,7 +1643,14 @@ fn collect_faces_fallback(
             i += 1;
             continue;
         };
-        if !is_unit_plane([a, b, c, d]) || !(1..=32).contains(&lc) {
+        if !is_unit_plane([a, b, c, d]) || lc == 0 {
+            i += 1;
+            continue;
+        }
+        if lc > MAX_FALLBACK_LOOPS {
+            warnings.push(format!(
+                "fallback CFace at 0x{po:x} reported {lc} loops (cap {MAX_FALLBACK_LOOPS}); skipping"
+            ));
             i += 1;
             continue;
         }

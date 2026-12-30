@@ -1447,3 +1447,166 @@ fn classic_version_map_ignores_trailing_schema_zip() {
     assert_eq!(doc.file_report.container_kind, ContainerKind::ClassicStream);
     assert_eq!(doc.file_report.orphaned_storey_refs, 0);
 }
+
+#[test]
+fn mirrored_instance_winding_matches_world_normal() {
+    use nimer_skp_codec::geometry::{cross3, dot3, flatten_scene, sub3};
+    use nimer_skp_codec::model::{
+        CComponentDefinition, CComponentInstance, CEdge, CEdgeUse, CFace, CLoop, CVertex,
+        EntitySet, FileHeader, SkpScene,
+    };
+
+    let def_ents = EntitySet {
+        vertices: vec![
+            CVertex {
+                id: 1,
+                pos: [0.0, 0.0, 0.0],
+            },
+            CVertex {
+                id: 2,
+                pos: [2.0, 0.0, 0.0],
+            },
+            CVertex {
+                id: 3,
+                pos: [2.0, 3.0, 0.0],
+            },
+            CVertex {
+                id: 4,
+                pos: [0.0, 3.0, 0.0],
+            },
+        ],
+        edges: vec![
+            CEdge {
+                id: 1,
+                start: 1,
+                end: 2,
+                soft: false,
+                smooth: false,
+                hidden: false,
+                layer_id: None,
+            },
+            CEdge {
+                id: 2,
+                start: 2,
+                end: 3,
+                soft: false,
+                smooth: false,
+                hidden: false,
+                layer_id: None,
+            },
+            CEdge {
+                id: 3,
+                start: 3,
+                end: 4,
+                soft: false,
+                smooth: false,
+                hidden: false,
+                layer_id: None,
+            },
+            CEdge {
+                id: 4,
+                start: 4,
+                end: 1,
+                soft: false,
+                smooth: false,
+                hidden: false,
+                layer_id: None,
+            },
+        ],
+        faces: vec![CFace {
+            id: 1,
+            plane: [0.0, 0.0, 1.0, 0.0],
+            outer_loop: CLoop {
+                edge_uses: vec![
+                    CEdgeUse {
+                        edge_id: 1,
+                        reversed: false,
+                    },
+                    CEdgeUse {
+                        edge_id: 2,
+                        reversed: false,
+                    },
+                    CEdgeUse {
+                        edge_id: 3,
+                        reversed: false,
+                    },
+                    CEdgeUse {
+                        edge_id: 4,
+                        reversed: false,
+                    },
+                ],
+            },
+            inner_loops: Vec::new(),
+            front_material_id: None,
+            back_material_id: None,
+            layer_id: None,
+            uv_front: None,
+            uv_back: None,
+        }],
+        instances: Vec::new(),
+    };
+
+    let mirrored_mat = [
+        -1.0, 0.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        0.0, 0.0, 1.0, 0.0, //
+        5.0, 0.0, 0.0, 1.0,
+    ];
+    let scene = SkpScene {
+        header: FileHeader {
+            container_kind: ContainerKind::VffZip,
+            format_version: "24.0.0".to_string(),
+            major_version: 24,
+            minor_version: 0,
+            build_version: 0,
+            guid: "mirrored-test".to_string(),
+            payload_offset: 0,
+            header_bytes: 0,
+        },
+        layers: Vec::new(),
+        materials: Vec::new(),
+        definitions: vec![CComponentDefinition {
+            id: "def-quad".to_string(),
+            name: "Quad".to_string(),
+            description: String::new(),
+            is_group: false,
+            entities: def_ents,
+        }],
+        entities: EntitySet {
+            instances: vec![CComponentInstance {
+                id: "inst-m".to_string(),
+                name: "Mirrored".to_string(),
+                definition_id: "def-quad".to_string(),
+                transform: mirrored_mat,
+                layer_id: None,
+                material_id: None,
+                is_group: false,
+                hidden: false,
+            }],
+            ..EntitySet::default()
+        },
+        section_planes: Vec::new(),
+        scenes: Vec::new(),
+        dimensions: Vec::new(),
+        texts: Vec::new(),
+        metadata: Default::default(),
+    };
+
+    let (faces, stats) = flatten_scene(&scene);
+    assert_eq!(stats.mirrored_instance_count, 1);
+    assert_eq!(faces.len(), 1);
+    let f = &faces[0];
+    assert!(f.mirrored);
+    assert!(f.indices.len() >= 6);
+    for tri in f.indices.chunks_exact(3) {
+        let a = f.vertices[tri[0] as usize];
+        let b = f.vertices[tri[1] as usize];
+        let c = f.vertices[tri[2] as usize];
+        let tri_n = cross3(sub3(b, a), sub3(c, a));
+        assert!(
+            dot3(tri_n, f.normal) > 0.0,
+            "triangle winding must agree with world normal (no double-flip): tri_n={tri_n:?}, face_n={:?}",
+            f.normal
+        );
+    }
+}
