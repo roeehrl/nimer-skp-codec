@@ -202,15 +202,17 @@ impl<'a> CArchiveReader<'a> {
                 .chunks_exact(2)
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
-            return Ok(String::from_utf16_lossy(&units));
+            return Ok(crate::normalize_hebrew_skp_text(&String::from_utf16_lossy(
+                &units,
+            )));
         }
-        // ANSI/UTF-8 fallback length-prefixed string.
+        // ANSI/UTF-8/Windows-1255/DOS-862 fallback length-prefixed string.
         let byte_len = self.read_string_length()?;
         if byte_len > MAX_STRING_CHARS {
             return Err(SkpError::size_limit("string length exceeds limit"));
         }
         let raw = self.read_bytes(byte_len)?;
-        Ok(String::from_utf8_lossy(raw).to_string())
+        Ok(crate::decode_skp_8bit_text(raw))
     }
 
     fn read_string_length(&mut self) -> Result<usize> {
@@ -235,7 +237,7 @@ impl<'a> CArchiveReader<'a> {
                 return Err(arch_err(format!("implausible class name len {name_len}")));
             }
             let name_bytes = self.read_bytes(name_len)?;
-            let name = String::from_utf8_lossy(name_bytes).to_string();
+            let name = crate::decode_skp_8bit_text(name_bytes);
             if self.map.len() >= MAX_OBJECT_TABLE {
                 return Err(SkpError::size_limit("CArchive class table full"));
             }

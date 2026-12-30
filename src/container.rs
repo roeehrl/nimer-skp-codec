@@ -317,7 +317,7 @@ fn decode_vff_zip(header: FileHeader, zip_bytes: &[u8]) -> Result<DecodedContain
                 .unwrap_or(name)
                 .trim_end_matches(".xml")
                 .trim_end_matches(".XML");
-            let text = String::from_utf8_lossy(bytes);
+            let text = crate::decode_skp_8bit_text(bytes);
             if let Some(mat) = parse_material_xml(fallback_id, &text) {
                 xml_materials.push(mat);
             } else {
@@ -418,7 +418,7 @@ impl<'a> TlvCursor<'a> {
     fn read_str(&mut self) -> Result<String> {
         let len = self.read_u16()? as usize;
         let b = self.read_bytes(len)?;
-        Ok(String::from_utf8_lossy(b).to_string())
+        Ok(crate::decode_skp_8bit_text(b))
     }
 
     fn read_opt_str(&mut self) -> Result<Option<String>> {

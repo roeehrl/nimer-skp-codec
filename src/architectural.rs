@@ -206,6 +206,38 @@ pub fn extract_canonical_document(decoded: DecodedContainer) -> CanonicalDocumen
     // 5. Extract closed room Spaces using floor slabs + Hebrew/English room text labels.
     let spaces = extract_spaces(&slabs, &scene, &storeys);
 
+    // Promote walls on shelter layers or bounding shelter spaces (>= 0.20 m) to "shelter".
+    let layer_names: std::collections::HashMap<&str, &str> = scene
+        .layers
+        .iter()
+        .map(|l| (l.id.as_str(), l.name.as_str()))
+        .collect();
+    for w in &mut walls {
+        let lname = w
+            .layer_id
+            .as_deref()
+            .and_then(|id| layer_names.get(id).copied())
+            .unwrap_or("");
+        let norm_hint = crate::normalize_hebrew_skp_text(&format!("{} {}", w.name, lname));
+        let on_shelter_layer = is_israeli_shelter_hint(&norm_hint.to_lowercase());
+        let bounds_shelter = w.thickness_m >= 0.20
+            && w.line_xy.len() >= 2
+            && spaces.iter().any(|sp| {
+                sp.use_kind == "shelter" && sp.storey_id == w.storey_id && {
+                    let mid = [
+                        (w.line_xy[0][0] + w.line_xy[1][0]) * 0.5,
+                        (w.line_xy[0][1] + w.line_xy[1][1]) * 0.5,
+                    ];
+                    sp.polygon_xy
+                        .iter()
+                        .any(|p| (p[0] - mid[0]).hypot(p[1] - mid[1]) <= 6.0)
+                }
+            });
+        if on_shelter_layer || bounds_shelter {
+            w.structural_role = "shelter".to_string();
+        }
+    }
+
     // 6. Build FreeShape FaceSets preserving crisp/soft/smooth edge flags & front/back materials.
     let shapes = build_free_shapes(&world_faces, &storeys);
 
@@ -1065,15 +1097,21 @@ fn extract_spaces(slabs: &[Slab], scene: &SkpScene, storeys: &[Storey]) -> Vec<S
 }
 
 fn classify_space_use(label: &str) -> &'static str {
-    let low = label.to_lowercase();
-    if low.contains("ממ\"ד")
-        || low.contains("ממ״ד")
-        || low.contains("ממד")
-        || low.contains("mamad")
-        || low.contains("shelter")
-    {
+    let norm = crate::normalize_hebrew_skp_text(label);
+    let low = norm.to_lowercase();
+    if low.contains("מבואת ממ") || low.contains("מבואה ממ") {
+        "corridor"
+    } else if is_israeli_shelter_hint(&low) {
         "shelter"
+    } else if low.contains("מרפסת שירות")
+        || low.contains("מסתור כביסה")
+        || low.contains("חדר כביסה")
+        || low.contains("חדר מכונות")
+        || low.contains("חדר חשמל")
+    {
+        "service"
     } else if low.contains("מרפסת")
+        || low.contains("גזוזטרה")
         || low.contains("balcony")
         || low.contains("terrace")
         || low.contains("חצר")
@@ -1081,7 +1119,8 @@ fn classify_space_use(label: &str) -> &'static str {
         "balcony"
     } else if low.contains("מטבח") || low.contains("kitchen") {
         "kitchen"
-    } else if low.contains("אמבט")
+    } else if low.contains("חדר רטוב")
+        || low.contains("אמבט")
         || low.contains("מקלח")
         || low.contains("שירותים")
         || low.contains("bath")
@@ -1091,16 +1130,41 @@ fn classify_space_use(label: &str) -> &'static str {
         "bathroom"
     } else if low.contains("מבואה")
         || low.contains("מסדרון")
+        || low.contains("פרוזדור")
         || low.contains("לובי")
         || low.contains("corridor")
         || low.contains("hall")
     {
         "corridor"
-    } else if low.contains("מחסן") || low.contains("storage") {
+    } else if low.contains("פיר") || low.contains("shaft") {
+        "shaft"
+    } else if low.contains("חדר מדרגות") || low.contains("stair") {
+        "stair"
+    } else if low.contains("מחסן") || low.contains("מזווה") || low.contains("storage") {
         "storage"
     } else {
         "habitable"
     }
+}
+
+fn is_israeli_shelter_hint(low: &str) -> bool {
+    if low.contains("מבואת ממ") || low.contains("מבואה ממ") {
+        return false;
+    }
+    low.contains("ממ\"ד")
+        || low.contains("ממ״ד")
+        || low.contains("ממד")
+        || low.contains("ממ\"ק")
+        || low.contains("ממ״ק")
+        || low.contains("ממק")
+        || low.contains("ממ\"מ")
+        || low.contains("ממ״מ")
+        || low.contains("מממ")
+        || low.contains("מקלט")
+        || low.contains("מרחב מוגן")
+        || low.contains("mamad")
+        || low.contains("mamak")
+        || low.contains("shelter")
 }
 
 // ============================================================================
@@ -1108,10 +1172,11 @@ fn classify_space_use(label: &str) -> &'static str {
 // ============================================================================
 
 fn classify_opening(hint: &str) -> Option<&'static str> {
-    let low = hint.to_lowercase();
-    if low.contains("door") || low.contains("דלת") {
+    let low = crate::normalize_hebrew_skp_text(hint).to_lowercase();
+    if low.contains("door") || low.contains("דלת") || low.contains("דלת הדף") {
         Some("door")
-    } else if low.contains("window") || low.contains("חלון") {
+    } else if low.contains("window") || low.contains("חלון") || low.contains("חלון הדף")
+    {
         Some("window")
     } else {
         None

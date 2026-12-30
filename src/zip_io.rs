@@ -142,7 +142,11 @@ pub fn read_zip_entries_with_limits(
         let name_bytes = zip_bytes
             .get(pos + 46..pos + 46 + name_len)
             .ok_or_else(|| SkpError::truncated("ZIP central header filename"))?;
-        let raw_name = String::from_utf8_lossy(name_bytes).to_string();
+        let raw_name = if flags & 0x0800 != 0 {
+            String::from_utf8_lossy(name_bytes).to_string()
+        } else {
+            crate::decode_skp_8bit_text(name_bytes)
+        };
         let name = sanitize_entry_name(&raw_name)?;
         pos = pos + 46 + name_len + extra_len + comment_len;
 
