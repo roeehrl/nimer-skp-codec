@@ -533,16 +533,21 @@ pub struct FlattenStats {
     pub warnings: Vec<String>,
 }
 
-/// Resolve an ordered `CLoop` into 3D world-space vertices and associated edges.
+/// Resolve an ordered `CLoop` into 3D world-space vertices and associated edges,
+/// rejecting stray off-plane or disconnected edges that can arise from classic
+/// `CArchive` slot drift.
 fn resolve_loop(
     cloop: &CLoop,
+    plane: [f64; 4],
     verts: &HashMap<u32, [f64; 3]>,
     edges: &HashMap<u32, &crate::model::CEdge>,
     world_mat: &[f64; 16],
     inherited_layer: Option<&str>,
 ) -> (Vec<[f64; 3]>, Vec<WorldEdge>) {
-    let mut ring = Vec::with_capacity(cloop.edge_uses.len());
-    let mut world_edges = Vec::with_capacity(cloop.edge_uses.len());
+    let pn_len = len3([plane[0], plane[1], plane[2]]);
+    let has_unit_normal = (0.95..=1.05).contains(&pn_len);
+    let mut local_segs: Vec<([f64; 3], [f64; 3], &crate::model::CEdge)> =
+        Vec::with_capacity(cloop.edge_uses.len());
     for eu in &cloop.edge_uses {
         if let Some(edge) = edges.get(&eu.edge_id) {
             let (s_id, e_id) = if eu.reversed {
@@ -551,22 +556,84 @@ fn resolve_loop(
                 (edge.start, edge.end)
             };
             if let (Some(&sp), Some(&ep)) = (verts.get(&s_id), verts.get(&e_id)) {
-                let ws = mat4_transform_point(world_mat, sp);
-                let we = mat4_transform_point(world_mat, ep);
-                ring.push(ws);
-                world_edges.push(WorldEdge {
-                    start: ws,
-                    end: we,
-                    soft: edge.soft,
-                    smooth: edge.smooth,
-                    hidden: edge.hidden,
-                    layer_id: edge
-                        .layer_id
-                        .clone()
-                        .or_else(|| inherited_layer.map(str::to_string)),
-                });
+                local_segs.push((sp, ep, edge));
             }
         }
+    }
+    if local_segs.len() < 3 {
+        return (Vec::new(), Vec::new());
+    }
+    // Reject stray off-plane edges (caused by classic CArchive slot drift) relative to the
+    // loop's median plane offset so valid faces whose header stores `d = 0.0` are never dropped.
+    let plane_d_med = if has_unit_normal {
+        let mut ds: Vec<f64> = local_segs
+            .iter()
+            .flat_map(|(sp, ep, _)| {
+                [
+                    plane[0] * sp[0] + plane[1] * sp[1] + plane[2] * sp[2],
+                    plane[0] * ep[0] + plane[1] * ep[1] + plane[2] * ep[2],
+                ]
+            })
+            .collect();
+        ds.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        Some(ds[ds.len() / 2])
+    } else {
+        None
+    };
+
+    let mut raw_segs: Vec<([f64; 3], [f64; 3], WorldEdge)> = Vec::with_capacity(local_segs.len());
+    for (sp, ep, edge) in local_segs {
+        if let Some(d_ref) = plane_d_med {
+            let ds = (plane[0] * sp[0] + plane[1] * sp[1] + plane[2] * sp[2] - d_ref).abs();
+            let de = (plane[0] * ep[0] + plane[1] * ep[1] + plane[2] * ep[2] - d_ref).abs();
+            if ds > 0.08 || de > 0.08 {
+                continue;
+            }
+        }
+        let ws = mat4_transform_point(world_mat, sp);
+        let we = mat4_transform_point(world_mat, ep);
+        raw_segs.push((
+            ws,
+            we,
+            WorldEdge {
+                start: ws,
+                end: we,
+                soft: edge.soft,
+                smooth: edge.smooth,
+                hidden: edge.hidden,
+                layer_id: edge
+                    .layer_id
+                    .clone()
+                    .or_else(|| inherited_layer.map(str::to_string)),
+            },
+        ));
+    }
+    if raw_segs.len() < 3 {
+        return (Vec::new(), Vec::new());
+    }
+    // Reject disconnected outlier segments jumping > 5 m away from the loop's median cluster.
+    let mut xs: Vec<f64> = raw_segs.iter().map(|s| s.0[0]).collect();
+    let mut ys: Vec<f64> = raw_segs.iter().map(|s| s.0[1]).collect();
+    let mut zs: Vec<f64> = raw_segs.iter().map(|s| s.0[2]).collect();
+    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    ys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    zs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let med = [xs[xs.len() / 2], ys[ys.len() / 2], zs[zs.len() / 2]];
+
+    let n = raw_segs.len();
+    let mut ring = Vec::with_capacity(n);
+    let mut world_edges = Vec::with_capacity(n);
+    for i in 0..n {
+        let (ws, we, wedge) = &raw_segs[i];
+        let prev_end = raw_segs[(i + n - 1) % n].1;
+        let next_start = raw_segs[(i + 1) % n].0;
+        let connected = len3(sub3(*ws, prev_end)) <= 0.05 || len3(sub3(*we, next_start)) <= 0.05;
+        let far_from_med = len3(sub3(*ws, med)) > 5.0 || len3(sub3(*we, med)) > 5.0;
+        if !connected && far_from_med {
+            continue;
+        }
+        ring.push(*ws);
+        world_edges.push(wedge.clone());
     }
     (ring, world_edges)
 }
@@ -754,6 +821,7 @@ fn process_face(
 
     let (outer_ring, mut all_edges) = resolve_loop(
         &face.outer_loop,
+        face.plane,
         vert_map,
         edge_map,
         world_mat,
@@ -765,7 +833,14 @@ fn process_face(
 
     let mut inner_rings = Vec::with_capacity(face.inner_loops.len());
     for inner in &face.inner_loops {
-        let (ir, ie) = resolve_loop(inner, vert_map, edge_map, world_mat, eff_layer.as_deref());
+        let (ir, ie) = resolve_loop(
+            inner,
+            face.plane,
+            vert_map,
+            edge_map,
+            world_mat,
+            eff_layer.as_deref(),
+        );
         if ir.len() >= 3 {
             stats.inner_hole_loop_count += 1;
             inner_rings.push(ir);

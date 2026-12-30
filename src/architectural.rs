@@ -386,6 +386,30 @@ fn detect_storeys(world_faces: &[WorldFace], scene: &SkpScene) -> Vec<Storey> {
         elevs.push(0.0);
     }
 
+    // If vertical/structural geometry reaches well below the lowest detected horizontal slab
+    // (e.g. a classic building model whose roof/canopy faces were decoded without a ground slab),
+    // anchor `lvl-0` at the true base elevation.
+    let min_geom_z = world_faces
+        .iter()
+        .filter(|f| {
+            ring_area_xy(&f.outer_ring) >= 0.5
+                || f.outer_ring
+                    .iter()
+                    .map(|p| p[2])
+                    .fold(f64::NEG_INFINITY, f64::max)
+                    - f.outer_ring
+                        .iter()
+                        .map(|p| p[2])
+                        .fold(f64::INFINITY, f64::min)
+                    >= 1.0
+        })
+        .flat_map(|f| f.outer_ring.iter().map(|p| p[2]))
+        .fold(f64::INFINITY, f64::min);
+    if min_geom_z.is_finite() && elevs[0] > min_geom_z + 1.5 {
+        let base_elev = (min_geom_z * 100.0).round() / 100.0;
+        elevs.insert(0, base_elev);
+    }
+
     elevs
         .iter()
         .enumerate()
@@ -775,6 +799,38 @@ fn find_nearest_wall(
 // Slabs, Roofs, Step-detected Stairs, and Spaces
 // ============================================================================
 
+fn min_oriented_width_xy(poly: &[[f64; 2]]) -> f64 {
+    if poly.len() < 3 {
+        return 0.0;
+    }
+    let mut best = f64::INFINITY;
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let elen = (dx * dx + dy * dy).sqrt();
+        if elen < 1e-6 {
+            continue;
+        }
+        let nx = -dy / elen;
+        let ny = dx / elen;
+        let mut p_min = f64::INFINITY;
+        let mut p_max = f64::NEG_INFINITY;
+        for p in poly {
+            let d = (p[0] - a[0]) * nx + (p[1] - a[1]) * ny;
+            p_min = p_min.min(d);
+            p_max = p_max.max(d);
+        }
+        best = best.min(p_max - p_min);
+    }
+    if best.is_finite() {
+        best
+    } else {
+        0.0
+    }
+}
+
 fn extract_slabs_and_roofs(faces: &[&WorldFace], storeys: &[Storey]) -> (Vec<Slab>, Vec<Roof>) {
     let mut slabs = Vec::new();
     let mut roofs = Vec::new();
@@ -817,6 +873,11 @@ fn extract_slabs_and_roofs(faces: &[&WorldFace], storeys: &[Storey]) -> (Vec<Sla
 
         // Flat upward-facing slab or flat roof
         if nz > 0.92 && f.normal[2] >= 0.0 {
+            let min_span_xy = min_oriented_width_xy(&poly_xy);
+            // Ignore narrow horizontal wall top/bottom cap strips (e.g. 8 m x 0.20 m = 1.6 m²).
+            if area < 3.0 || min_span_xy < 0.65 {
+                continue;
+            }
             let is_top_roof = max_wall_z.is_finite()
                 && z_avg >= max_wall_z - 0.15
                 && z_avg >= storeys.last().map(|s| s.elevation_m).unwrap_or(0.0) + 1.8;

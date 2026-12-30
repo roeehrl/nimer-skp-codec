@@ -505,8 +505,10 @@ pub fn decode_versioned_carchive(
         }
 
         let mut prev_end_slot = next_slot;
+        let mut parsed_sections: Vec<(usize, u32, EntitySet)> = Vec::new();
         for (sec_i, &sec_start) in section_starts.iter().enumerate() {
             let sec_end = section_starts.get(sec_i + 1).copied().unwrap_or(geom_end);
+            let mut def_slot = prev_end_slot;
             // Each subsequent CComponentDefinition section starts with:
             // CComponentDefinition (+1) + inline CLayer (+1) before its first entity.
             // If a CThumbnail wNewClassTag appeared in the preceding gap, account for it (+2).
@@ -519,6 +521,7 @@ pub fn decode_versioned_carchive(
                 if has_new_thumb {
                     prev_end_slot += 2;
                 }
+                def_slot = prev_end_slot;
                 prev_end_slot += 2;
             }
             let mut target_entities = EntitySet::default();
@@ -555,10 +558,14 @@ pub fn decode_versioned_carchive(
             };
             parser.walk();
             prev_end_slot = parser.next_slot;
-
-            scene.entities.vertices.extend(target_entities.vertices);
-            scene.entities.edges.extend(target_entities.edges);
-            scene.entities.faces.extend(target_entities.faces);
+            parsed_sections.push((sec_i, def_slot, target_entities));
+        }
+        // Keep all parsed geometry in `scene.entities` because classic CArchive component
+        // definition sections share global `slot_to_vid`/`slot_to_eid` tables with root entities.
+        for (_sec_i, _def_slot, ents) in parsed_sections {
+            scene.entities.vertices.extend(ents.vertices);
+            scene.entities.edges.extend(ents.edges);
+            scene.entities.faces.extend(ents.faces);
         }
         next_slot = prev_end_slot;
         let _ = next_slot;
@@ -656,6 +663,15 @@ pub fn decode_versioned_carchive(
         });
         let _ = dc;
     }
+
+    // Omit unresolved empty classic CGroup instances whose def-slot has no populated definition
+    // (their vertices/edges/faces were already appended to root `scene.entities` above).
+    let def_ids: std::collections::HashSet<&str> =
+        scene.definitions.iter().map(|d| d.id.as_str()).collect();
+    scene
+        .entities
+        .instances
+        .retain(|inst| def_ids.contains(inst.definition_id.as_str()));
 
     // Extract first CCamera if present.
     if let Some(cc) = find_class("CCamera") {
