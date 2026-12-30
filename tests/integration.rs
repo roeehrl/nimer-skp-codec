@@ -1407,3 +1407,43 @@ fn carchive_big_object_tag_stairs_sloped_roof_and_zip_bounds() {
     assert!(doc.building.roofs.iter().any(|rf| rf.pitch_deg > 20.0));
     assert_eq!(doc.file_report.orphaned_storey_refs, 0);
 }
+
+#[test]
+fn classic_version_map_ignores_trailing_schema_zip() {
+    let mut skp = Vec::new();
+    skp.extend_from_slice(&FORMAT_MAGIC_BYTES);
+    write_utf16_header_str(&mut skp, "{15.0.1}");
+    skp.extend_from_slice(&[0x42u8; 16]);
+    // Optional empty UTF-16LE string + 4-byte timestamp before CVersionMap.
+    skp.extend_from_slice(&[0xFF, 0xFE, 0xFF, 0x00, 0x01, 0x02, 0x03, 0x04]);
+    let expected_offset = skp.len();
+
+    // Minimal CVersionMap + CMaterial + trailing embedded schema ZIP near EOF.
+    let mut stream = Vec::new();
+    stream.extend_from_slice(&[0xFF, 0xFF, 0x00, 0x00, 0x0B, 0x00]);
+    stream.extend_from_slice(b"CVersionMap");
+    write_utf16_header_str(&mut stream, "CFace");
+    stream.extend_from_slice(&3u32.to_le_bytes());
+    write_utf16_header_str(&mut stream, "CMaterial");
+    stream.extend_from_slice(&12u32.to_le_bytes());
+    // Trailing non-model schema ZIP near EOF (must NOT be misclassified as VFF).
+    stream.extend_from_slice(&[0u8; 1024]);
+    let schema_zip = write_zip_entries(&[
+        ("Schemas/IFC2X3.xsd", b"<schema/>"),
+        ("document.xml", b"<doc/>"),
+    ])
+    .unwrap();
+    stream.extend_from_slice(&schema_zip);
+    skp.extend_from_slice(&stream);
+
+    let report = inspect_skp(&skp).expect("inspect classic v15 with trailing zip");
+    assert_eq!(report.container_kind, ContainerKind::ClassicStream);
+    assert_eq!(report.format_version, "15.0.1");
+    assert_eq!(report.payload_offset, expected_offset);
+    assert!(!report.has_lossless_chunk);
+    assert!(report.entries.iter().any(|e| e.contains("CVersionMap")));
+
+    let doc = read_skp(&skp).expect("read classic v15 with trailing zip");
+    assert_eq!(doc.file_report.container_kind, ContainerKind::ClassicStream);
+    assert_eq!(doc.file_report.orphaned_storey_refs, 0);
+}

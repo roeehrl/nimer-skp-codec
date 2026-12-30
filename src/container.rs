@@ -175,23 +175,42 @@ pub fn parse_header(data: &[u8]) -> Result<FileHeader> {
     }
 
     let rest = &data[after_guid..];
+    // Only classify as modern VFF/ZIP when major_version >= 21, OR when a ZIP
+    // appears right after the header (<= 512 bytes) and actually contains `model.dat`.
+    // Classic v3-v20 CArchive streams can embed a `CSchemaZipFile` ZIP near EOF;
+    // never mistake that trailing schema archive for a VFF container.
     if let Some(rel_zip) = find_zip_offset(rest) {
+        let near_header = rel_zip <= 512;
         let payload_offset = after_guid + rel_zip;
-        return Ok(FileHeader {
-            container_kind: ContainerKind::VffZip,
-            format_version: ver_str.trim_matches(|c| c == '{' || c == '}').to_string(),
-            major_version: major,
-            minor_version: minor,
-            build_version: build,
-            guid,
-            header_bytes: after_guid,
-            payload_offset,
-        });
+        if major >= 21 || near_header {
+            let has_model_dat = if major >= 21 {
+                true
+            } else {
+                read_zip_entries(&data[payload_offset..])
+                    .map(|m| m.keys().any(|k| k.eq_ignore_ascii_case("model.dat")))
+                    .unwrap_or(false)
+            };
+            if has_model_dat {
+                return Ok(FileHeader {
+                    container_kind: ContainerKind::VffZip,
+                    format_version: ver_str.trim_matches(|c| c == '{' || c == '}').to_string(),
+                    major_version: major,
+                    minor_version: minor,
+                    build_version: build,
+                    guid,
+                    header_bytes: after_guid,
+                    payload_offset,
+                });
+            }
+        }
     }
 
-    // Check for embedded [MS-CFB] compound file header.
+    // Check for embedded [MS-CFB] compound file header near header start.
     let cfb_sig = crate::cfb::CFB_SIGNATURE;
-    if let Some(rel_cfb) = rest.windows(8).position(|w| w == cfb_sig) {
+    if let Some(rel_cfb) = rest[..rest.len().min(512)]
+        .windows(8)
+        .position(|w| w == cfb_sig)
+    {
         return Ok(FileHeader {
             container_kind: ContainerKind::ClassicCfb,
             format_version: ver_str.trim_matches(|c| c == '{' || c == '}').to_string(),
@@ -204,9 +223,17 @@ pub fn parse_header(data: &[u8]) -> Result<FileHeader> {
         });
     }
 
-    // Classic MFC CArchive stream starts directly after the GUID.
+    // Classic MFC CArchive stream: optional empty UTF-16LE string (`FF FE FF 00`)
+    // + 4-byte timestamp before `CVersionMap` (`FF FF <schema> 0B 00 "CVersionMap"`).
     if rest.len() < 4 {
         return Err(SkpError::truncated("missing container body after header"));
+    }
+    let mut stream_offset = after_guid;
+    if rest.len() >= 8 && rest[0] == 0xFF && rest[1] == 0xFE && rest[2] == 0xFF && rest[3] == 0x00 {
+        // Optional empty string + 4-byte LE timestamp when followed by wNewClassTag.
+        if rest.len() >= 10 && rest[8] == 0xFF && rest[9] == 0xFF {
+            stream_offset = after_guid + 8;
+        }
     }
     Ok(FileHeader {
         container_kind: ContainerKind::ClassicStream,
@@ -215,8 +242,8 @@ pub fn parse_header(data: &[u8]) -> Result<FileHeader> {
         minor_version: minor,
         build_version: build,
         guid,
-        header_bytes: after_guid,
-        payload_offset: after_guid,
+        header_bytes: stream_offset,
+        payload_offset: stream_offset,
     })
 }
 
@@ -741,6 +768,15 @@ fn decode_classic_carchive(
     stream: &[u8],
     entries: Vec<String>,
 ) -> Result<DecodedContainer> {
+    if crate::classic_archive::is_versioned_carchive(stream) {
+        let res = crate::classic_archive::decode_versioned_carchive(header, stream, entries)?;
+        return Ok(DecodedContainer {
+            scene: res.scene,
+            entries: res.entries,
+            has_lossless_chunk: false,
+            warnings: res.warnings,
+        });
+    }
     let mut ar = CArchiveReader::new(stream);
     let mut warnings = Vec::new();
     let mut scene = SkpScene {

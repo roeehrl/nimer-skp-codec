@@ -4,6 +4,7 @@
 pub mod architectural;
 pub mod carchive;
 pub mod cfb;
+pub mod classic_archive;
 pub mod container;
 pub mod error;
 pub mod export;
