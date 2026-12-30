@@ -1,0 +1,115 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux:
+    name: Build Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --bin nimer-skp-codec
+
+      - name: Compress binary
+        run: gzip -9 -c target/release/nimer-skp-codec > "nimer-skp-codec-linux-${{ matrix.arch }}.gz"
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nimer-skp-codec-linux-${{ matrix.arch }}
+          path: nimer-skp-codec-linux-${{ matrix.arch }}.gz
+          if-no-files-found: error
+
+  build-wasm:
+    name: Build WebAssembly
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release WebAssembly module
+        run: cargo build --lib --target wasm32-unknown-unknown --features wasm --release
+
+      - name: Install matching wasm-bindgen CLI
+        run: |
+          WB_VER=$(awk '/^name = "wasm-bindgen"$/{f=1;next} f && /^version = "/{gsub(/"/,"",$3); print $3; exit}' Cargo.lock)
+          echo "Detected wasm-bindgen version: ${WB_VER}"
+          curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WB_VER}/wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl.tar.gz" -o /tmp/wb.tar.gz
+          tar -xzf /tmp/wb.tar.gz -C /tmp
+          install -m 0755 "/tmp/wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl/wasm-bindgen" "$HOME/.cargo/bin/wasm-bindgen"
+          wasm-bindgen --version
+
+      - name: Generate JS bindings and package archive
+        run: |
+          wasm-bindgen --target web --out-dir pkg target/wasm32-unknown-unknown/release/nimer_skp_codec.wasm
+          tar -czf nimer-skp-codec-wasm.tar.gz pkg
+
+      - name: Upload WASM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nimer-skp-codec-wasm
+          path: nimer-skp-codec-wasm.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-linux, build-wasm]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum nimer-skp-codec-linux-amd64.gz nimer-skp-codec-linux-arm64.gz nimer-skp-codec-wasm.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/nimer-skp-codec-linux-amd64.gz
+            dist/nimer-skp-codec-linux-arm64.gz
+            dist/nimer-skp-codec-wasm.tar.gz
+            dist/SHA256SUMS

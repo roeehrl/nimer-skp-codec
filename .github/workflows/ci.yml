@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Format, Clippy, Native Tests & WASM Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (native targets)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run Clippy (wasm32-unknown-unknown)
+        run: cargo clippy --lib --target wasm32-unknown-unknown --features wasm -- -D warnings
+
+      - name: Run unit, round-trip & CLI integration tests
+        run: cargo test --all-targets
+
+      - name: Build release CLI binary
+        run: cargo build --release
+
+      - name: Build release WebAssembly module
+        run: cargo build --lib --target wasm32-unknown-unknown --features wasm --release

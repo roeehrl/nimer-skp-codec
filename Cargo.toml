@@ -1,0 +1,38 @@
+[package]
+name = "nimer-skp-codec"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "Apache-2.0"
+description = "Clean-room .skp binary container reader, B-Rep tessellator, 2D floor-plan section-cut extractor, GLB/IFC4/SVG exporter, and minimal VFF writer in Rust and WebAssembly"
+repository = "https://github.com/roeehrl/nimer-skp-codec"
+readme = "README.md"
+keywords = ["cad", "bim", "mesh", "3d", "wasm"]
+categories = ["parser-implementations", "graphics", "science", "wasm"]
+
+[lib]
+name = "nimer_skp_codec"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "nimer-skp-codec"
+path = "src/main.rs"
+
+[features]
+default = []
+wasm = ["dep:wasm-bindgen"]
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+crc32fast = "1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2"
+uuid = { version = "1.10", default-features = false, features = ["std", "serde", "v5"] }
+wasm-bindgen = { version = "0.2", optional = true }
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
