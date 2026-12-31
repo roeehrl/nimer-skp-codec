@@ -1610,3 +1610,286 @@ fn mirrored_instance_winding_matches_world_normal() {
         );
     }
 }
+
+#[test]
+fn same_sign_thin_wall_pairing_single_skin_shell_and_opening_hosting() {
+    use nimer_skp_codec::architectural::extract_canonical_document;
+    use nimer_skp_codec::container::DecodedContainer;
+    use nimer_skp_codec::model::{
+        CComponentDefinition, CComponentInstance, CEdge, CEdgeUse, CFace, CLoop, CVertex,
+        EntitySet, FileHeader, SkpScene,
+    };
+
+    fn push_quad(
+        ents: &mut EntitySet,
+        pts: [[f64; 3]; 4],
+        normal: [f64; 3],
+        holes: Vec<Vec<[f64; 3]>>,
+    ) {
+        let mut add_ring = |ring: &[[f64; 3]]| -> CLoop {
+            let base_v = (ents.vertices.len() + 1) as u32;
+            for (i, &p) in ring.iter().enumerate() {
+                ents.vertices.push(CVertex {
+                    id: base_v + i as u32,
+                    pos: p,
+                });
+            }
+            let mut edge_uses = Vec::new();
+            for i in 0..ring.len() {
+                let eid = (ents.edges.len() + 1) as u32;
+                ents.edges.push(CEdge {
+                    id: eid,
+                    start: base_v + i as u32,
+                    end: base_v + ((i + 1) % ring.len()) as u32,
+                    soft: false,
+                    smooth: false,
+                    hidden: false,
+                    layer_id: None,
+                });
+                edge_uses.push(CEdgeUse {
+                    edge_id: eid,
+                    reversed: false,
+                });
+            }
+            CLoop { edge_uses }
+        };
+        let outer_loop = add_ring(&pts);
+        let inner_loops = holes.iter().map(|h| add_ring(h)).collect();
+        let fid = (ents.faces.len() + 1) as u32;
+        ents.faces.push(CFace {
+            id: fid,
+            plane: [normal[0], normal[1], normal[2], 0.0],
+            outer_loop,
+            inner_loops,
+            front_material_id: None,
+            back_material_id: None,
+            layer_id: None,
+            uv_front: None,
+            uv_back: None,
+        });
+    }
+
+    let mut ents = EntitySet::default();
+    // Floor slab so storey elevation is 0.0.
+    push_quad(
+        &mut ents,
+        [
+            [0.0, 0.0, 0.0],
+            [20.0, 0.0, 0.0],
+            [20.0, 10.0, 0.0],
+            [0.0, 10.0, 0.0],
+        ],
+        [0.0, 0.0, 1.0],
+        Vec::new(),
+    );
+    // Short 0.42 m strip inserted BEFORE the two 20 m front faces (must NOT hijack pairing).
+    push_quad(
+        &mut ents,
+        [
+            [12.0, -0.37, 0.0],
+            [12.42, -0.37, 0.0],
+            [12.42, -0.37, 3.0],
+            [12.0, -0.37, 3.0],
+        ],
+        [0.0, -1.0, 0.0],
+        Vec::new(),
+    );
+    // Two parallel 20 m vertical faces separated by 0.051 m with SAME-sign normals (+Y).
+    // Outer skin carries a window hole loop at x=[17.0, 18.2], z=[1.0, 2.2].
+    push_quad(
+        &mut ents,
+        [
+            [0.0, -0.0255, 0.0],
+            [20.0, -0.0255, 0.0],
+            [20.0, -0.0255, 3.5],
+            [0.0, -0.0255, 3.5],
+        ],
+        [0.0, 1.0, 0.0],
+        vec![vec![
+            [17.0, -0.0255, 1.0],
+            [18.2, -0.0255, 1.0],
+            [18.2, -0.0255, 2.2],
+            [17.0, -0.0255, 2.2],
+        ]],
+    );
+    push_quad(
+        &mut ents,
+        [
+            [0.0, 0.0255, 0.0],
+            [20.0, 0.0255, 0.0],
+            [20.0, 0.0255, 3.5],
+            [0.0, 0.0255, 3.5],
+        ],
+        [0.0, 1.0, 0.0],
+        Vec::new(),
+    );
+    // Duplicate parallel face 0.30 m behind the paired front wall (must NOT emit a duplicate shell wall).
+    push_quad(
+        &mut ents,
+        [
+            [4.0, 0.30, 0.0],
+            [8.0, 0.30, 0.0],
+            [8.0, 0.30, 3.0],
+            [4.0, 0.30, 3.0],
+        ],
+        [0.0, 1.0, 0.0],
+        Vec::new(),
+    );
+    // Unpaired long/tall rear single-skin shell wall (len=10 m, h=3.2 m, y=9.5 m).
+    push_quad(
+        &mut ents,
+        [
+            [0.0, 9.5, 0.0],
+            [10.0, 9.5, 0.0],
+            [10.0, 9.5, 3.2],
+            [0.0, 9.5, 3.2],
+        ],
+        [0.0, -1.0, 0.0],
+        Vec::new(),
+    );
+
+    // Door component definition (1.0 x 0.1 x 2.1 m).
+    let mut door_ents = EntitySet::default();
+    push_quad(
+        &mut door_ents,
+        [
+            [-0.5, -0.05, 0.0],
+            [0.5, -0.05, 0.0],
+            [0.5, -0.05, 2.1],
+            [-0.5, -0.05, 2.1],
+        ],
+        [0.0, -1.0, 0.0],
+        Vec::new(),
+    );
+    let identity_at = |x: f64, y: f64| {
+        [
+            1.0, 0.0, 0.0, 0.0, //
+            0.0, 1.0, 0.0, 0.0, //
+            0.0, 0.0, 1.0, 0.0, //
+            x, y, 0.0, 1.0,
+        ]
+    };
+    ents.instances.push(CComponentInstance {
+        id: "inst-door-near".to_string(),
+        name: "Door - near".to_string(),
+        definition_id: "def-door".to_string(),
+        transform: identity_at(5.0, 0.40),
+        layer_id: None,
+        material_id: None,
+        is_group: false,
+        hidden: false,
+    });
+    ents.instances.push(CComponentInstance {
+        id: "inst-door-far".to_string(),
+        name: "Door - far".to_string(),
+        definition_id: "def-door".to_string(),
+        transform: identity_at(5.0, 4.50),
+        layer_id: None,
+        material_id: None,
+        is_group: false,
+        hidden: false,
+    });
+
+    let scene = SkpScene {
+        header: FileHeader {
+            container_kind: ContainerKind::VffZip,
+            format_version: "24.0.0".to_string(),
+            major_version: 24,
+            minor_version: 0,
+            build_version: 0,
+            guid: "thin-shell-test".to_string(),
+            payload_offset: 0,
+            header_bytes: 0,
+        },
+        layers: Vec::new(),
+        materials: Vec::new(),
+        definitions: vec![CComponentDefinition {
+            id: "def-door".to_string(),
+            name: "Door".to_string(),
+            description: String::new(),
+            is_group: false,
+            entities: door_ents,
+        }],
+        entities: ents,
+        section_planes: Vec::new(),
+        scenes: Vec::new(),
+        dimensions: Vec::new(),
+        texts: Vec::new(),
+        metadata: Default::default(),
+    };
+
+    let doc = extract_canonical_document(DecodedContainer {
+        scene,
+        entries: Vec::new(),
+        has_lossless_chunk: false,
+        warnings: Vec::new(),
+    });
+
+    // Exactly 2 walls: the paired 20 m x 0.051 m front wall and the 10 m single-skin rear shell wall.
+    assert_eq!(
+        doc.building.walls.len(),
+        2,
+        "walls={:?}",
+        doc.building.walls
+    );
+    let front = doc
+        .building
+        .walls
+        .iter()
+        .find(|w| (w.thickness_m - 0.051).abs() < 0.002)
+        .expect("paired 0.051 m front wall");
+    let front_len = (front.line_xy[1][0] - front.line_xy[0][0])
+        .hypot(front.line_xy[1][1] - front.line_xy[0][1]);
+    assert!((front_len - 20.0).abs() < 1e-3, "front_len={front_len}");
+
+    let shell = doc
+        .building
+        .walls
+        .iter()
+        .find(|w| (w.thickness_m - 0.15).abs() < 1e-3)
+        .expect("single-skin 0.15 m rear shell wall");
+    assert!(shell.is_external);
+    assert_eq!(shell.structural_role, "exterior_wall");
+
+    // Unhosted "Door - far" is dropped from openings (but kept in shapes);
+    // "Door - near" projects cleanly onto front wall centerline; hole window sits inside [0, 20].
+    assert_eq!(
+        doc.building.openings.len(),
+        2,
+        "openings={:?}",
+        doc.building.openings
+    );
+    assert!(doc.building.openings.iter().all(|o| !o.host_id.is_empty()));
+    assert!(doc.building.openings.iter().all(|o| o.name != "Door - far"));
+    assert!(doc.shapes.iter().any(|s| s.name == "Door - far"));
+
+    let near = doc
+        .building
+        .openings
+        .iter()
+        .find(|o| o.name == "Door - near")
+        .expect("hosted near door");
+    assert_eq!(near.host_id, front.id);
+    assert!(
+        (near.position_xy[0] - 5.0).abs() < 1e-3 && near.position_xy[1].abs() < 1e-3,
+        "pos={:?}",
+        near.position_xy
+    );
+    let expected_off = (near.position_xy[0] - front.line_xy[0][0])
+        .hypot(near.position_xy[1] - front.line_xy[0][1]);
+    assert!(
+        (near.offset_m - expected_off).abs() < 1e-2,
+        "offset={} expected={expected_off}",
+        near.offset_m
+    );
+    assert!((near.rotation_rad - front.angle_deg.to_radians()).abs() < 1e-6);
+
+    let win = doc
+        .building
+        .openings
+        .iter()
+        .find(|o| o.kind == "window")
+        .expect("hole-loop window");
+    assert_eq!(win.host_id, front.id);
+    assert!(win.offset_m >= 0.0 && win.offset_m <= front_len);
+}

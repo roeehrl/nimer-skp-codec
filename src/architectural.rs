@@ -20,8 +20,13 @@ use crate::model::{
 };
 
 const SECTION_CUT_HEIGHT_M: f64 = 1.10;
-const MIN_WALL_THICKNESS_M: f64 = 0.06;
+const MIN_WALL_THICKNESS_M: f64 = 0.045;
 const MAX_WALL_THICKNESS_M: f64 = 0.65;
+const SINGLE_SKIN_MIN_LENGTH_M: f64 = 1.50;
+const SINGLE_SKIN_MIN_HEIGHT_M: f64 = 2.0;
+const SINGLE_SKIN_DEDUP_DIST_M: f64 = 0.65;
+const SINGLE_SKIN_DEDUP_ANGLE_DEG: f64 = 10.0;
+const SINGLE_SKIN_THICKNESS_M: f64 = 0.15;
 /// Only snap angles strictly smaller than 0.23 degrees from cardinal axes.
 const CARDINAL_JITTER_DEG: f64 = 0.23;
 
@@ -67,11 +72,7 @@ pub fn extract_canonical_document(decoded: DecodedContainer) -> CanonicalDocumen
         let sid = assign_storey_id(&storeys, bb_min[2]).to_string();
 
         if let Some(op_kind) = classify_opening(&hint) {
-            let (width_m, rotation_rad) = if dx >= dy {
-                (dx, 0.0)
-            } else {
-                (dy, std::f64::consts::FRAC_PI_2)
-            };
+            let width_m = if dx >= dy { dx } else { dy };
             let elev = storey_elevation(&storeys, &sid);
             let sill_m = (bb_min[2] - elev).max(0.0);
             comp_openings.push(CompOpening {
@@ -85,7 +86,6 @@ pub fn extract_canonical_document(decoded: DecodedContainer) -> CanonicalDocumen
                 width_m,
                 height_m: dz,
                 sill_m,
-                rotation_rad,
                 storey_id: sid,
             });
             fixture_paths.insert(path.clone());
@@ -172,15 +172,13 @@ pub fn extract_canonical_document(decoded: DecodedContainer) -> CanonicalDocumen
     }
 
     // Host component-based openings (doors/windows) onto nearest wall on the same storey.
+    // Drop unhosted component openings (their 3D faces remain preserved in `shapes`).
     for co in comp_openings {
-        let host = find_nearest_wall(&walls, &co.storey_id, co.pos, 0.75);
-        let (host_id, offset_m, final_rot) = match host {
-            Some((wid, off, w_ang)) => (wid, off, w_ang.to_radians()),
-            None => (String::new(), 0.0, co.rotation_rad),
-        };
-        if host_id.is_empty() && walls.is_empty() {
+        let Some((host_id, proj_xy, offset_m, w_ang)) =
+            find_nearest_wall(&walls, &co.storey_id, co.pos, 0.75)
+        else {
             continue;
-        }
+        };
         let oid = format!("op-{}", openings.len() + 1);
         openings.push(Opening {
             id: oid,
@@ -188,12 +186,12 @@ pub fn extract_canonical_document(decoded: DecodedContainer) -> CanonicalDocumen
             kind: co.kind,
             storey_id: co.storey_id,
             host_id,
-            position_xy: co.pos,
-            offset_m,
+            position_xy: proj_xy,
+            offset_m: (offset_m * 1000.0).round() / 1000.0,
             width_m: co.width_m,
             height_m: co.height_m,
             sill_m: co.sill_m,
-            rotation_rad: final_rot,
+            rotation_rad: w_ang.to_radians(),
         });
     }
 
@@ -492,7 +490,6 @@ fn storey_elevation(storeys: &[Storey], sid: &str) -> f64 {
 struct CutSegment {
     p0: [f64; 2],
     p1: [f64; 2],
-    normal_xy: [f64; 2],
     length: f64,
     z_min: f64,
     z_max: f64,
@@ -532,16 +529,9 @@ fn extract_storey_walls_and_holes(
         if let Some((a, b)) = intersect_ring_with_plane_z(&face.outer_ring, cut_z) {
             let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
             if len >= 0.20 {
-                let nxy_len = (face.normal[0].powi(2) + face.normal[1].powi(2)).sqrt();
-                let normal_xy = if nxy_len > 1e-6 {
-                    [face.normal[0] / nxy_len, face.normal[1] / nxy_len]
-                } else {
-                    [-(b[1] - a[1]) / len, (b[0] - a[0]) / len]
-                };
                 segments.push(CutSegment {
                     p0: a,
                     p1: b,
-                    normal_xy,
                     length: len,
                     z_min,
                     z_max,
@@ -550,6 +540,13 @@ fn extract_storey_walls_and_holes(
             }
         }
     }
+
+    // Pair longest faces first so short jamb/trim strips cannot hijack full-span walls.
+    segments.sort_by(|a, b| {
+        b.length
+            .total_cmp(&a.length)
+            .then_with(|| a.face_idx.cmp(&b.face_idx))
+    });
 
     let mut used = vec![false; segments.len()];
     let mut walls = Vec::new();
@@ -598,11 +595,8 @@ fn extract_storey_walls_and_holes(
             if ov_max - ov_min < 0.25 {
                 continue;
             }
-            // Verify opposing outward normals when oriented consistently.
-            let ndot = si.normal_xy[0] * sj.normal_xy[0] + si.normal_xy[1] * sj.normal_xy[1];
-            if ndot > 0.5 {
-                continue;
-            }
+            // Allow same-sign normals too when pairing parallel inner/outer wall faces
+            // (classic imports can have consistently flipped normals across both skins).
             if dist < best_thick {
                 best_thick = dist;
                 best_j = Some(j);
@@ -659,6 +653,71 @@ fn extract_storey_walls_and_holes(
         }
     }
 
+    // Emit single-skin shell walls for remaining long/tall unpaired vertical faces
+    // that do not duplicate an already-emitted wall within 0.65 m and 10 degrees.
+    let dedup_cos = SINGLE_SKIN_DEDUP_ANGLE_DEG.to_radians().cos();
+    for (i, seg) in segments.iter().enumerate() {
+        if used[i]
+            || seg.length < SINGLE_SKIN_MIN_LENGTH_M
+            || (seg.z_max - seg.z_min) < SINGLE_SKIN_MIN_HEIGHT_M
+        {
+            continue;
+        }
+        let u_seg = [
+            (seg.p1[0] - seg.p0[0]) / seg.length,
+            (seg.p1[1] - seg.p0[1]) / seg.length,
+        ];
+        let seg_mid = [(seg.p0[0] + seg.p1[0]) * 0.5, (seg.p0[1] + seg.p1[1]) * 0.5];
+        let duplicates_existing = walls.iter().any(|w| {
+            if w.line_xy.len() < 2 {
+                return false;
+            }
+            let wa = w.line_xy[0];
+            let wb = w.line_xy[1];
+            let wdx = wb[0] - wa[0];
+            let wdy = wb[1] - wa[1];
+            let wlen = wdx.hypot(wdy);
+            if wlen < 1e-6 {
+                return false;
+            }
+            let u_w = [wdx / wlen, wdy / wlen];
+            let parallel_dot = (u_seg[0] * u_w[0] + u_seg[1] * u_w[1]).abs();
+            if parallel_dot < dedup_cos {
+                return false;
+            }
+            let t = (((seg_mid[0] - wa[0]) * wdx + (seg_mid[1] - wa[1]) * wdy) / (wlen * wlen))
+                .clamp(0.0, 1.0);
+            let proj = [wa[0] + t * wdx, wa[1] + t * wdy];
+            (seg_mid[0] - proj[0]).hypot(seg_mid[1] - proj[1]) <= SINGLE_SKIN_DEDUP_DIST_M
+        });
+        if duplicates_existing {
+            continue;
+        }
+
+        used[i] = true;
+        let (a_snapped, b_snapped, angle_deg) = snap_micro_jitter(seg.p0, seg.p1);
+        let height_m = (seg.z_max - seg.z_min).max(0.5);
+        let base_off = seg.z_min - storey.elevation_m;
+        let wid = format!("wall-{}", wall_start_idx + walls.len() + 1);
+        let f_src = faces[seg.face_idx];
+        let w_local_idx = walls.len();
+        walls.push(Wall {
+            id: wid,
+            name: format!("קיר {:.0} ס\"מ", SINGLE_SKIN_THICKNESS_M * 100.0),
+            storey_id: storey.id.clone(),
+            line_xy: vec![a_snapped, b_snapped],
+            thickness_m: SINGLE_SKIN_THICKNESS_M,
+            base_offset_m: (base_off * 1000.0).round() / 1000.0,
+            height_m: (height_m * 1000.0).round() / 1000.0,
+            angle_deg,
+            is_external: true,
+            structural_role: "exterior_wall".to_string(),
+            material_id: f_src.front_material_id.clone(),
+            layer_id: f_src.layer_id.clone(),
+        });
+        face_to_wall.insert(seg.face_idx, w_local_idx);
+    }
+
     // Extract hosted openings from inner hole loops on paired wall faces (deduplicating front/back).
     let mut seen_openings: Vec<(usize, f64, f64)> = Vec::new();
     for (&face_idx, &w_local_idx) in &face_to_wall {
@@ -687,6 +746,10 @@ fn extract_storey_walls_and_holes(
             let height_m = (z_max - z_min).max(0.1);
             let sill_m = (z_min - storey.elevation_m).max(0.0);
             let offset_m = (t_min + t_max) * 0.5;
+            if offset_m < -0.05 || offset_m > wlen + 0.05 {
+                continue;
+            }
+            let offset_m = offset_m.clamp(0.0, wlen);
 
             // Skip matching hole from the opposite parallel face of the same wall.
             let dup = seen_openings.iter().any(|&(wi, off, w)| {
@@ -806,8 +869,8 @@ fn find_nearest_wall(
     storey_id: &str,
     pos: [f64; 2],
     max_dist: f64,
-) -> Option<(String, f64, f64)> {
-    let mut best: Option<(f64, String, f64, f64)> = None;
+) -> Option<(String, [f64; 2], f64, f64)> {
+    let mut best: Option<(f64, String, [f64; 2], f64, f64)> = None;
     for w in walls {
         if w.storey_id != storey_id || w.line_xy.len() < 2 {
             continue;
@@ -821,10 +884,10 @@ fn find_nearest_wall(
         let proj = [a[0] + t * dx, a[1] + t * dy];
         let d = ((pos[0] - proj[0]).powi(2) + (pos[1] - proj[1]).powi(2)).sqrt();
         if d <= max_dist && best.as_ref().is_none_or(|b| d < b.0) {
-            best = Some((d, w.id.clone(), t * len, w.angle_deg));
+            best = Some((d, w.id.clone(), proj, t * len, w.angle_deg));
         }
     }
-    best.map(|(_, id, off, ang)| (id, off, ang))
+    best.map(|(_, id, proj, off, ang)| (id, proj, off, ang))
 }
 
 // ============================================================================
@@ -955,7 +1018,6 @@ struct CompOpening {
     width_m: f64,
     height_m: f64,
     sill_m: f64,
-    rotation_rad: f64,
     storey_id: String,
 }
 
